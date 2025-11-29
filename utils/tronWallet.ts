@@ -1,7 +1,17 @@
 import * as bip39 from 'bip39';
 
 const TRON_BIP44_PATH = "m/44'/195'/0'/0"; // TRON's BIP44 path
-const USDT_CONTRACT_ADDRESS = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'; // USDT TRC20
+
+// Network Configuration
+const USE_TESTNET = true; // true = Nile Testnet, false = Mainnet
+const MAINNET_HOST = 'https://api.trongrid.io';
+const TESTNET_HOST = 'https://nile.trongrid.io'; // Nile Testnet
+const TRON_HOST = USE_TESTNET ? TESTNET_HOST : MAINNET_HOST;
+
+// USDT Contract Addresses
+const USDT_MAINNET = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'; // USDT TRC20 Mainnet
+const USDT_TESTNET = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf'; // USDT TRC20 Testnet (Nile)
+const USDT_CONTRACT_ADDRESS = USE_TESTNET ? USDT_TESTNET : USDT_MAINNET;
 
 export interface WalletInfo {
   mnemonic: string;
@@ -46,6 +56,9 @@ export function importWalletFromMnemonic(mnemonic: string): WalletInfo {
   }
 
   const TronWeb = require('tronweb');
+  const tronWeb = new TronWeb({
+    fullHost: TRON_HOST,
+  });
   
   // Use TronWeb's built-in mnemonic to address conversion
   const path = `${TRON_BIP44_PATH}/0`;
@@ -97,7 +110,7 @@ export async function getWalletBalance(address: string): Promise<WalletBalance> 
   try {
     const TronWeb = require('tronweb');
     const tronWeb = new TronWeb({
-      fullHost: 'https://api.trongrid.io',
+      fullHost: TRON_HOST,
     });
 
     // Get TRX balance
@@ -137,7 +150,7 @@ export async function transferTRX(
   try {
     const TronWeb = require('tronweb');
     const tronWeb = new TronWeb({
-      fullHost: 'https://api.trongrid.io',
+      fullHost: TRON_HOST,
       privateKey: fromPrivateKey,
     });
 
@@ -214,7 +227,7 @@ export async function transferUSDT(
   try {
     const TronWeb = require('tronweb');
     const tronWeb = new TronWeb({
-      fullHost: 'https://api.trongrid.io',
+      fullHost: TRON_HOST,
       privateKey: fromPrivateKey,
     });
 
@@ -357,7 +370,7 @@ export async function distributeBalance(
   const results: TransferResult[] = [];
   const TronWeb = require('tronweb');
   const tronWeb = new TronWeb({
-    fullHost: 'https://api.trongrid.io',
+    fullHost: TRON_HOST,
     privateKey: fromPrivateKey,
   });
 
