@@ -2,16 +2,32 @@ import * as bip39 from 'bip39';
 
 const TRON_BIP44_PATH = "m/44'/195'/0'/0"; // TRON's BIP44 path
 
-// Network Configuration
-const USE_TESTNET = true; // true = Nile Testnet, false = Mainnet
+// Network Configuration - Dinamik olarak değişebilir
+let USE_TESTNET = true; // true = Nile Testnet, false = Mainnet
 const MAINNET_HOST = 'https://api.trongrid.io';
 const TESTNET_HOST = 'https://nile.trongrid.io'; // Nile Testnet
-const TRON_HOST = USE_TESTNET ? TESTNET_HOST : MAINNET_HOST;
+const MAINNET_EXPLORER = 'https://tronscan.org';
+const TESTNET_EXPLORER = 'https://nile.tronscan.org';
 
 // USDT Contract Addresses
 const USDT_MAINNET = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'; // USDT TRC20 Mainnet
 const USDT_TESTNET = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf'; // USDT TRC20 Testnet (Nile)
-const USDT_CONTRACT_ADDRESS = USE_TESTNET ? USDT_TESTNET : USDT_MAINNET;
+
+// Get current network config
+export function getNetworkConfig() {
+  return {
+    isTestnet: USE_TESTNET,
+    host: USE_TESTNET ? TESTNET_HOST : MAINNET_HOST,
+    usdtContract: USE_TESTNET ? USDT_TESTNET : USDT_MAINNET,
+    explorer: USE_TESTNET ? TESTNET_EXPLORER : MAINNET_EXPLORER,
+    networkName: USE_TESTNET ? 'Nile Testnet' : 'Mainnet',
+  };
+}
+
+// Set network (for switching)
+export function setNetwork(isTestnet: boolean) {
+  USE_TESTNET = isTestnet;
+}
 
 export interface WalletInfo {
   mnemonic: string;
@@ -55,9 +71,10 @@ export function importWalletFromMnemonic(mnemonic: string): WalletInfo {
     throw new Error('Invalid mnemonic phrase');
   }
 
+  const config = getNetworkConfig();
   const TronWeb = require('tronweb');
   const tronWeb = new TronWeb({
-    fullHost: TRON_HOST,
+    fullHost: config.host,
   });
   
   // Use TronWeb's built-in mnemonic to address conversion
@@ -69,6 +86,37 @@ export function importWalletFromMnemonic(mnemonic: string): WalletInfo {
     privateKey: wallet.privateKey,
     address: wallet.address,
   };
+}
+
+// Import wallet from private key
+export function importWalletFromPrivateKey(privateKey: string): Omit<WalletInfo, 'mnemonic'> {
+  const config = getNetworkConfig();
+  const TronWeb = require('tronweb');
+  
+  // Clean private key
+  const cleanPrivateKey = privateKey.trim().startsWith('0x') 
+    ? privateKey.trim().slice(2) 
+    : privateKey.trim();
+  
+  // Validate private key length
+  if (cleanPrivateKey.length !== 64) {
+    throw new Error('Invalid private key length. Must be 64 characters');
+  }
+  
+  const tronWeb = new TronWeb({
+    fullHost: config.host,
+  });
+  
+  try {
+    const address = tronWeb.address.fromPrivateKey(cleanPrivateKey);
+    
+    return {
+      privateKey: cleanPrivateKey,
+      address,
+    };
+  } catch (error: any) {
+    throw new Error('Invalid private key: ' + error.message);
+  }
 }
 
 // Derive multiple addresses from mnemonic
@@ -108,21 +156,36 @@ export function deriveAddresses(
 // Get wallet balance (TRX and USDT)
 export async function getWalletBalance(address: string): Promise<WalletBalance> {
   try {
+    const config = getNetworkConfig();
     const TronWeb = require('tronweb');
     const tronWeb = new TronWeb({
-      fullHost: TRON_HOST,
+      fullHost: config.host,
     });
+
+    console.log(`Fetching balance for ${address} from ${config.host}`);
 
     // Get TRX balance
     const trxBalance = await tronWeb.trx.getBalance(address);
     const trxInTRX = trxBalance / 1_000_000; // Convert from SUN to TRX
+    
+    console.log(`TRX Balance: ${trxInTRX} TRX`);
 
     // Get USDT balance (TRC20)
     let usdtBalance = 0;
     try {
-      const contract = await tronWeb.contract().at(USDT_CONTRACT_ADDRESS);
-      const usdtBalanceRaw = await contract.balanceOf(address).call();
-      usdtBalance = Number(usdtBalanceRaw) / 1_000_000; // USDT has 6 decimals
+      // Validate and set address
+      if (!tronWeb.isAddress(address)) {
+        console.error('Invalid address format:', address);
+        usdtBalance = 0;
+      } else {
+        // Set default address for TronWeb instance
+        tronWeb.setAddress(address);
+        
+        const contract = await tronWeb.contract().at(config.usdtContract);
+        const usdtBalanceRaw = await contract.methods.balanceOf(address).call();
+        usdtBalance = Number(usdtBalanceRaw) / 1_000_000; // USDT has 6 decimals
+        console.log(`USDT Balance: ${usdtBalance} USDT (Contract: ${config.usdtContract})`);
+      }
     } catch (error) {
       console.log('USDT balance fetch failed:', error);
       usdtBalance = 0;
@@ -133,7 +196,7 @@ export async function getWalletBalance(address: string): Promise<WalletBalance> 
       usdt: usdtBalance,
     };
   } catch (error) {
-    console.error('Error fetching balance:', error);
+    console.error('Error fetching balance for', address, ':', error);
     return {
       trx: 0,
       usdt: 0,
@@ -148,13 +211,24 @@ export async function transferTRX(
   amount: number
 ): Promise<TransferResult> {
   try {
+    const config = getNetworkConfig();
     const TronWeb = require('tronweb');
+    
+    // Clean private key (remove 0x prefix if exists)
+    const cleanPrivateKey = fromPrivateKey.startsWith('0x') 
+      ? fromPrivateKey.slice(2) 
+      : fromPrivateKey;
+    
+    console.log('Transfer TRX - Network:', config.host);
+    console.log('Private key length:', cleanPrivateKey.length);
+    
     const tronWeb = new TronWeb({
-      fullHost: TRON_HOST,
-      privateKey: fromPrivateKey,
+      fullHost: config.host,
+      privateKey: cleanPrivateKey,
     });
 
-    const fromAddress = tronWeb.address.fromPrivateKey(fromPrivateKey);
+    const fromAddress = tronWeb.address.fromPrivateKey(cleanPrivateKey);
+    console.log('From address:', fromAddress);
 
     // Check balance
     const balance = await tronWeb.trx.getBalance(fromAddress);
@@ -225,16 +299,27 @@ export async function transferUSDT(
   amount: number
 ): Promise<TransferResult> {
   try {
+    const config = getNetworkConfig();
     const TronWeb = require('tronweb');
+    
+    // Clean private key (remove 0x prefix if exists)
+    const cleanPrivateKey = fromPrivateKey.startsWith('0x') 
+      ? fromPrivateKey.slice(2) 
+      : fromPrivateKey;
+    
+    console.log('Transfer USDT - Network:', config.host);
+    console.log('USDT Contract:', config.usdtContract);
+    
     const tronWeb = new TronWeb({
-      fullHost: TRON_HOST,
-      privateKey: fromPrivateKey,
+      fullHost: config.host,
+      privateKey: cleanPrivateKey,
     });
 
-    const fromAddress = tronWeb.address.fromPrivateKey(fromPrivateKey);
+    const fromAddress = tronWeb.address.fromPrivateKey(cleanPrivateKey);
+    console.log('From address:', fromAddress);
 
     // Check USDT balance
-    const contract = await tronWeb.contract().at(USDT_CONTRACT_ADDRESS);
+    const contract = await tronWeb.contract().at(config.usdtContract);
     const usdtBalanceRaw = await contract.balanceOf(fromAddress).call();
     const usdtBalance = Number(usdtBalanceRaw) / 1_000_000;
 
@@ -344,7 +429,7 @@ export async function bulkTransfer(
       results.push(result);
 
       // Small delay to avoid rate limiting
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      await new Promise(resolve => setTimeout(resolve, 200));
     } catch (error: any) {
       results.push({
         success: false,
@@ -367,14 +452,21 @@ export async function distributeBalance(
   type: 'TRX' | 'USDT',
   amountPerWallet?: number // If not provided, split equally
 ): Promise<TransferResult[]> {
+  const config = getNetworkConfig();
   const results: TransferResult[] = [];
   const TronWeb = require('tronweb');
+  
+  // Clean private key
+  const cleanPrivateKey = fromPrivateKey.startsWith('0x') 
+    ? fromPrivateKey.slice(2) 
+    : fromPrivateKey;
+  
   const tronWeb = new TronWeb({
-    fullHost: TRON_HOST,
-    privateKey: fromPrivateKey,
+    fullHost: config.host,
+    privateKey: cleanPrivateKey,
   });
 
-  const fromAddress = tronWeb.address.fromPrivateKey(fromPrivateKey);
+  const fromAddress = tronWeb.address.fromPrivateKey(cleanPrivateKey);
 
   try {
     // Get source balance
@@ -468,7 +560,7 @@ export async function distributeBalance(
         results.push(result);
 
         // Small delay to avoid rate limiting
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        await new Promise(resolve => setTimeout(resolve, 200));
       } catch (error: any) {
         results.push({
           success: false,

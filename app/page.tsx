@@ -2,11 +2,13 @@
 
 import { useState, useEffect } from 'react';
 import QRCode from 'qrcode';
-import { generateWallet, importWalletFromMnemonic, deriveAddresses, getWalletBalance, transferTRX, transferUSDT, bulkTransfer, distributeBalance, type WalletInfo, type DerivedWallet, type TransferResult } from '@/utils/tronWallet';
+import { generateWallet, importWalletFromMnemonic, importWalletFromPrivateKey, deriveAddresses, getWalletBalance, transferTRX, transferUSDT, bulkTransfer, distributeBalance, getNetworkConfig, setNetwork, type WalletInfo, type DerivedWallet, type TransferResult } from '@/utils/tronWallet';
 
 export default function Home() {
   const [wallet, setWallet] = useState<WalletInfo | null>(null);
   const [importMnemonic, setImportMnemonic] = useState('');
+  const [importPrivateKey, setImportPrivateKey] = useState('');
+  const [importMode, setImportMode] = useState<'mnemonic' | 'privatekey'>('mnemonic');
   const [derivedWallets, setDerivedWallets] = useState<DerivedWallet[]>([]);
   const [currentPage, setCurrentPage] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -34,8 +36,21 @@ export default function Home() {
   const [distributionMode, setDistributionMode] = useState<'equal' | 'custom'>('equal');
   const [customAmountPerWallet, setCustomAmountPerWallet] = useState('');
   const [sourceWallet, setSourceWallet] = useState<DerivedWallet | null>(null);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [networkConfig, setNetworkConfig] = useState(getNetworkConfig());
 
   const walletsPerPage = 10;
+
+  // Toggle network
+  const handleNetworkToggle = () => {
+    const newIsTestnet = !networkConfig.isTestnet;
+    setNetwork(newIsTestnet);
+    setNetworkConfig(getNetworkConfig());
+    
+    // Don't clear wallet - just switch network
+    // Balances will refresh automatically
+    setBalances({}); // Clear balances to force refresh
+  };
 
   // Generate new wallet
   const handleGenerateWallet = () => {
@@ -47,6 +62,7 @@ export default function Home() {
       setDerivedWallets([]);
       setCurrentPage(0);
       setImportMnemonic('');
+      setImportPrivateKey('');
     } catch (err) {
       setError('Cüzdan oluşturulurken hata oluştu');
       console.error(err);
@@ -60,21 +76,35 @@ export default function Home() {
     try {
       setLoading(true);
       setError('');
-      const importedWallet = importWalletFromMnemonic(importMnemonic.trim());
-      setWallet(importedWallet);
+      
+      if (importMode === 'mnemonic') {
+        const importedWallet = importWalletFromMnemonic(importMnemonic.trim());
+        setWallet(importedWallet);
+      } else {
+        const importedWallet = importWalletFromPrivateKey(importPrivateKey.trim());
+        // Private key import doesn't have mnemonic, so can't derive wallets
+        setWallet({
+          mnemonic: '', // No mnemonic for private key import
+          privateKey: importedWallet.privateKey,
+          address: importedWallet.address,
+        });
+      }
+      
       setDerivedWallets([]);
       setCurrentPage(0);
-    } catch (err) {
-      setError('Geçersiz mnemonic kelimeler. Lütfen 12 kelime giriniz.');
+      setImportMnemonic('');
+      setImportPrivateKey('');
+    } catch (err: any) {
+      setError(err.message || 'Import hatası');
       console.error(err);
     } finally {
       setLoading(false);
     }
   };
 
-  // Load derived wallets for current page
+  // Load derived wallets for current page (refresh on network change)
   useEffect(() => {
-    if (wallet) {
+    if (wallet && wallet.mnemonic) {
       const loadWallets = async () => {
         try {
           setLoading(true);
@@ -82,15 +112,18 @@ export default function Home() {
           const derived = deriveAddresses(wallet.mnemonic, startIndex, walletsPerPage);
           setDerivedWallets(derived);
           
-          // Load balances for derived wallets
+          // Load balances for derived wallets (refresh on network change)
           setLoadingBalances(true);
           for (const w of derived) {
-            if (!balances[w.address]) {
+            try {
               const balance = await getWalletBalance(w.address);
+              console.log(`Wallet ${w.index} (${w.address}):`, balance);
               setBalances(prev => ({
                 ...prev,
                 [w.address]: balance,
               }));
+            } catch (err) {
+              console.error(`Balance error for ${w.address}:`, err);
             }
           }
         } catch (err) {
@@ -104,21 +137,57 @@ export default function Home() {
       
       loadWallets();
     }
-  }, [wallet, currentPage]);
+  }, [wallet, currentPage, networkConfig]);
 
-  // Load balance for main wallet
+  // Load balance for main wallet (refresh on wallet or network change)
   useEffect(() => {
-    if (wallet && !balances[wallet.address]) {
+    if (wallet) {
       const loadMainBalance = async () => {
-        const balance = await getWalletBalance(wallet.address);
-        setBalances(prev => ({
-          ...prev,
-          [wallet.address]: balance,
-        }));
+        try {
+          const balance = await getWalletBalance(wallet.address);
+          console.log('Main wallet balance:', balance);
+          setBalances(prev => ({
+            ...prev,
+            [wallet.address]: balance,
+          }));
+        } catch (err) {
+          console.error('Main wallet balance error:', err);
+        }
       };
       loadMainBalance();
     }
-  }, [wallet]);
+  }, [wallet, networkConfig]);
+
+  // Auto-refresh balances every 30 seconds
+  useEffect(() => {
+    if (!wallet || !autoRefresh) return;
+
+    const refreshInterval = setInterval(async () => {
+      console.log('Auto-refreshing balances...');
+      
+      // Refresh main wallet
+      try {
+        const mainBalance = await getWalletBalance(wallet.address);
+        setBalances(prev => ({ ...prev, [wallet.address]: mainBalance }));
+      } catch (err) {
+        console.error('Auto-refresh main wallet error:', err);
+      }
+
+      // Refresh all visible derived wallets with longer delays
+      for (const w of derivedWallets) {
+        try {
+          const balance = await getWalletBalance(w.address);
+          setBalances(prev => ({ ...prev, [w.address]: balance }));
+        } catch (err) {
+          console.error(`Auto-refresh error for ${w.address}:`, err);
+        }
+        // Minimal delay between requests
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }, 30000); // 30 seconds
+
+    return () => clearInterval(refreshInterval);
+  }, [wallet, derivedWallets, autoRefresh]);
 
   // Copy to clipboard
   const copyToClipboard = async (text: string, index?: number) => {
@@ -392,33 +461,50 @@ export default function Home() {
   return (
     <main className="min-h-screen p-4 md:p-8 lg:p-12">
       <div className="max-w-6xl mx-auto">
-        {/* Testnet Warning Banner */}
-        <div className="mb-6 bg-gradient-to-r from-yellow-400 to-orange-500 text-white p-4 rounded-lg shadow-lg">
-          <div className="flex items-center justify-center gap-3">
-            <svg className="w-6 h-6 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
-              <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
-            </svg>
-            <div className="flex-1 text-center">
-              <p className="font-bold text-lg">⚠️ NILE TEST NETWORK ACTIVE ⚠️</p>
-              <p className="text-sm">Bu test ağıdır. Gerçek para kullanılmaz. Mainnet için utils/tronWallet.ts dosyasında USE_TESTNET = false yapın.</p>
+        {/* Header with Network Toggle */}
+        <div className="flex items-center justify-between mb-8">
+          <div>
+            <div className="flex items-center gap-3 mb-2">
+              <svg className="w-10 h-10 text-tron-red" fill="currentColor" viewBox="0 0 24 24">
+                <path d="M12 2L2 7v10c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-10-5zm0 18c-3.31 0-6-2.69-6-6s2.69-6 6-6 6 2.69 6 6-2.69 6-6 6z"/>
+              </svg>
+              <h1 className="text-4xl font-bold bg-gradient-to-r from-tron-red to-red-600 bg-clip-text text-transparent">
+                TRON Wallet Manager
+              </h1>
             </div>
+            <p className="text-gray-600 dark:text-gray-400">
+              HD Cüzdan oluşturun ve yönetin
+            </p>
+          </div>
+          
+          {/* Network Toggle - Minimal */}
+          <div className="flex items-center gap-3">
+            {networkConfig.isTestnet && (
+              <a
+                href="https://nileex.io/join/getJoinPage"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-sm bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400 px-3 py-1.5 rounded-lg hover:bg-orange-200 dark:hover:bg-orange-900/50 transition-colors"
+              >
+                Test TRX
+              </a>
+            )}
+            <button
+              onClick={handleNetworkToggle}
+              className={`text-sm px-4 py-2 rounded-lg font-medium transition-all ${
+                networkConfig.isTestnet
+                  ? 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-300 hover:bg-yellow-200 dark:hover:bg-yellow-900/50'
+                  : 'bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300 hover:bg-green-200 dark:hover:bg-green-900/50'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <span className={`w-2 h-2 rounded-full ${networkConfig.isTestnet ? 'bg-yellow-500' : 'bg-green-500'} animate-pulse`}></span>
+                {networkConfig.networkName}
+              </span>
+            </button>
           </div>
         </div>
 
-        {/* Header */}
-        <div className="text-center mb-12">
-          <div className="flex items-center justify-center gap-3 mb-4">
-            <svg className="w-12 h-12 text-tron-red" fill="currentColor" viewBox="0 0 24 24">
-              <path d="M12 2L2 7v10c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-10-5zm0 18c-3.31 0-6-2.69-6-6s2.69-6 6-6 6 2.69 6 6-2.69 6-6 6z"/>
-            </svg>
-            <h1 className="text-5xl font-bold bg-gradient-to-r from-tron-red to-red-600 bg-clip-text text-transparent">
-              TRON Wallet Manager
-            </h1>
-          </div>
-          <p className="text-gray-600 dark:text-gray-400 text-lg">
-            HD Cüzdan oluşturun ve yönetin
-          </p>
-        </div>
 
         {/* Wallet Generation/Import Section */}
         {!wallet && (
@@ -443,19 +529,65 @@ export default function Home() {
             {/* Import Wallet */}
             <div className="border-t dark:border-gray-700 pt-8">
               <h3 className="text-xl font-semibold mb-4">Cüzdan İçe Aktar</h3>
-              <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-                12 kelimelik mnemonic kodunuzu girin (boşluklarla ayrılmış)
-              </p>
-              <textarea
-                value={importMnemonic}
-                onChange={(e) => setImportMnemonic(e.target.value)}
-                placeholder="word1 word2 word3 ..."
-                rows={3}
-                className="input-field mb-4"
-              />
+              
+              {/* Import Mode Selection */}
+              <div className="flex gap-3 mb-4">
+                <button
+                  onClick={() => setImportMode('mnemonic')}
+                  className={`flex-1 py-2 px-4 rounded-lg font-semibold transition-colors ${
+                    importMode === 'mnemonic'
+                      ? 'bg-tron-red text-white'
+                      : 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300'
+                  }`}
+                >
+                  Mnemonic (12 Kelime)
+                </button>
+                <button
+                  onClick={() => setImportMode('privatekey')}
+                  className={`flex-1 py-2 px-4 rounded-lg font-semibold transition-colors ${
+                    importMode === 'privatekey'
+                      ? 'bg-tron-red text-white'
+                      : 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300'
+                  }`}
+                >
+                  Private Key
+                </button>
+              </div>
+              
+              {importMode === 'mnemonic' ? (
+                <>
+                  <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
+                    12 kelimelik mnemonic kodunuzu girin (boşluklarla ayrılmış)
+                  </p>
+                  <textarea
+                    value={importMnemonic}
+                    onChange={(e) => setImportMnemonic(e.target.value)}
+                    placeholder="word1 word2 word3 ..."
+                    rows={3}
+                    className="input-field mb-4"
+                  />
+                </>
+              ) : (
+                <>
+                  <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
+                    64 karakterlik private key'inizi girin (0x öneki opsiyonel)
+                  </p>
+                  <input
+                    type="text"
+                    value={importPrivateKey}
+                    onChange={(e) => setImportPrivateKey(e.target.value)}
+                    placeholder="64 karakterlik private key..."
+                    className="input-field mb-4"
+                  />
+                  <p className="text-xs text-yellow-600 dark:text-yellow-400 mb-4">
+                    ⚠️ Private key ile import edildiğinde sadece ana cüzdan görünür, alt cüzdanlar türetilemez.
+                  </p>
+                </>
+              )}
+              
               <button
                 onClick={handleImportWallet}
-                disabled={loading || !importMnemonic.trim()}
+                disabled={loading || (importMode === 'mnemonic' ? !importMnemonic.trim() : !importPrivateKey.trim())}
                 className="btn-secondary w-full md:w-auto flex items-center justify-center gap-2"
               >
                 <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -480,26 +612,44 @@ export default function Home() {
             <div className="card">
               <div className="flex justify-between items-center mb-6">
                 <h2 className="text-2xl font-bold">Ana Cüzdan Bilgileri</h2>
-                <button
-                  onClick={() => {
-                    setWallet(null);
-                    setDerivedWallets([]);
-                    setCurrentPage(0);
-                    setImportMnemonic('');
-                    setError('');
-                    setQrCodes({});
-                  }}
-                  className="text-sm bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 px-4 py-2 rounded-lg transition-colors flex items-center gap-2"
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                  </svg>
-                  Yeni Cüzdan
-                </button>
+                <div className="flex gap-2">
+                  <button
+                    onClick={async () => {
+                      if (!wallet) return;
+                      setLoadingBalances(true);
+                      try {
+                        const mainBalance = await getWalletBalance(wallet.address);
+                        setBalances(prev => ({ ...prev, [wallet.address]: mainBalance }));
+                      } catch (err) {
+                        console.error('Refresh error:', err);
+                      } finally {
+                        setLoadingBalances(false);
+                      }
+                    }}
+                    disabled={loadingBalances}
+                    className="text-sm bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400 hover:bg-blue-200 dark:hover:bg-blue-900/50 px-3 py-2 rounded-lg transition-colors flex items-center gap-2"
+                  >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                    </svg>
+                    {loadingBalances ? 'Yenileniyor...' : 'Bakiyeyi Yenile'}
+                  </button>
+                  <button
+                    onClick={() => window.open(window.location.href, '_blank')}
+                    className="text-sm bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 px-4 py-2 rounded-lg transition-colors flex items-center gap-2"
+                    title="Yeni sekmede yeni cüzdan"
+                  >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                    </svg>
+                    Yeni Cüzdan
+                  </button>
+                </div>
               </div>
 
               <div className="space-y-4">
-                {/* Mnemonic */}
+                {/* Mnemonic - Only show if exists */}
+                {wallet.mnemonic && (
                 <div>
                   <label className="block text-sm font-semibold mb-2 text-gray-700 dark:text-gray-300 flex items-center gap-2">
                     <svg className="w-5 h-5 text-yellow-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -528,6 +678,7 @@ export default function Home() {
                     Bu kelimeleri güvenli bir yerde saklayın. Bu kelimeleri kaybederseniz cüzdanınıza erişemezsiniz!
                   </p>
                 </div>
+                )}
 
                 {/* Address */}
                 <div>
@@ -649,10 +800,34 @@ export default function Home() {
                     Private key'inizi asla kimseyle paylaşmayın!
                   </p>
                 </div>
+
+                {/* Transfer Button for Main Wallet */}
+                <div className="border-t dark:border-gray-700 pt-4">
+                  <button
+                    onClick={() => {
+                      setSelectedWallet({
+                        index: -1,
+                        address: wallet.address,
+                        privateKey: wallet.privateKey,
+                        path: wallet.mnemonic ? "m/44'/195'/0'/0/0" : "imported",
+                      });
+                      setShowTransferModal(true);
+                      setTransferMode('single');
+                      setTransferResults([]);
+                    }}
+                    className="btn-primary w-full flex items-center justify-center gap-2"
+                  >
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+                    </svg>
+                    Ana Cüzdandan Transfer Yap
+                  </button>
+                </div>
               </div>
             </div>
 
-            {/* Derived Wallets */}
+            {/* Derived Wallets - Only show if we have mnemonic */}
+            {wallet.mnemonic && (
             <div className="card">
               <div className="flex justify-between items-center mb-6">
                 <h2 className="text-2xl font-bold flex items-center gap-2">
@@ -662,6 +837,43 @@ export default function Home() {
                   Alt Cüzdanlar (HD Wallets)
                 </h2>
                 <div className="flex gap-2">
+                  <button
+                    onClick={() => setAutoRefresh(!autoRefresh)}
+                    className={`btn-secondary flex items-center gap-2 text-sm ${autoRefresh ? 'bg-green-600 hover:bg-green-700' : ''}`}
+                  >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                    </svg>
+                    Otomatik Yenileme: {autoRefresh ? 'Açık' : 'Kapalı'}
+                  </button>
+                  <button
+                    onClick={async () => {
+                      if (!wallet) return;
+                      setLoadingBalances(true);
+                      try {
+                        // Refresh main wallet
+                        const mainBalance = await getWalletBalance(wallet.address);
+                        setBalances(prev => ({ ...prev, [wallet.address]: mainBalance }));
+                        
+                        // Refresh all derived wallets
+                        for (const w of derivedWallets) {
+                          const balance = await getWalletBalance(w.address);
+                          setBalances(prev => ({ ...prev, [w.address]: balance }));
+                        }
+                      } catch (err) {
+                        console.error('Refresh error:', err);
+                      } finally {
+                        setLoadingBalances(false);
+                      }
+                    }}
+                    disabled={loadingBalances}
+                    className="btn-primary flex items-center gap-2 text-sm"
+                  >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                    </svg>
+                    {loadingBalances ? 'Yenileniyor...' : 'Şimdi Yenile'}
+                  </button>
                   <button
                     onClick={() => {
                       setShowTransferModal(true);
@@ -916,6 +1128,25 @@ export default function Home() {
                 </>
               )}
             </div>
+            )}
+            
+            {/* Message if imported from private key */}
+            {!wallet.mnemonic && (
+              <div className="card">
+                <div className="text-center py-8">
+                  <svg className="w-16 h-16 mx-auto text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  <h3 className="text-xl font-semibold mb-2">Alt Cüzdanlar Kullanılamıyor</h3>
+                  <p className="text-gray-600 dark:text-gray-400">
+                    Private key ile import edilmiş cüzdanlar için alt cüzdan türetme özelliği kullanılamaz.
+                  </p>
+                  <p className="text-sm text-gray-500 dark:text-gray-500 mt-2">
+                    Alt cüzdan özelliğini kullanmak için mnemonic (12 kelime) ile cüzdan oluşturun veya import edin.
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1244,12 +1475,12 @@ export default function Home() {
                           <p className="font-mono text-xs">Amount: {result.amount} {result.type}</p>
                           {result.txid && (
                             <a
-                              href={`https://nile.tronscan.org/#/transaction/${result.txid}`}
+                              href={`${networkConfig.explorer}/#/transaction/${result.txid}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-xs underline mt-1 block"
                             >
-                              TxID: {result.txid.slice(0, 8)}...{result.txid.slice(-6)} (Nile Testnet)
+                              TxID: {result.txid.slice(0, 8)}...{result.txid.slice(-6)} ({networkConfig.networkName})
                             </a>
                           )}
                         </>
